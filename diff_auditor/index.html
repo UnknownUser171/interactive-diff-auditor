@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interactive Diff Auditor</title>
+<style>
+* { box-sizing: border-box } body { margin: 0; background: #101720; color: #e6edf3; font: 15px system-ui, sans-serif }
+header, main { max-width: 1440px; margin: auto; padding: 20px 24px } header { border-bottom: 1px solid #394454 }
+h1 { margin: 0 0 6px; font-size: 25px } p { line-height: 1.5 } .muted { color: #aab8c7 }
+button, select, input { font: inherit; border-radius: 6px; padding: 9px 13px; border: 1px solid #526175; background: #202c3b; color: inherit }
+button { cursor: pointer } button:disabled { opacity: .5; cursor: not-allowed } .approve { background: #17613c } .reject { background: #713239 }
+.toolbar, .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap } select { flex: 1; min-width: 220px }
+.panel { margin-top: 18px; border: 1px solid #394454; border-radius: 10px; overflow: hidden }
+.details { padding: 16px; background: #192330 } .details h2 { margin: 0 0 8px; overflow-wrap: anywhere }
+.columns, .row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) }
+.columns div { padding: 10px 14px; font-weight: 650; background: #243142 } .columns div + div, .cell + .cell { border-left: 1px solid #435165 }
+.code { max-height: 55vh; overflow: auto; background: #141d28; font: 13px/1.65 ui-monospace, Consolas, monospace }
+.cell { display: flex; min-width: 0; white-space: pre; overflow-x: auto; padding: 0 10px; min-height: 22px }
+.num { color: #a0adbb; min-width: 42px; user-select: none; flex-shrink: 0 } .old { background: #54272d; color: #ffd5d8 } .new { background: #184631; color: #c1f5d4 }
+.editor { padding: 16px } label { display: block; margin-bottom: 8px } input { width: 100%; font-family: ui-monospace, Consolas, monospace }
+.actions { margin-top: 14px } #status { white-space: pre-wrap; color: #ffc98c } [hidden] { display: none !important }
+@media(max-width: 600px) { header, main { padding: 14px } .num { min-width: 30px } .cell { padding: 0 4px } }
+</style>
+</head>
+<body>
+<header><h1>Interactive Diff Auditor</h1><div class="muted">Lokalny przegląd zmian · zapis wyłącznie po zatwierdzeniu</div></header>
+<main>
+<div class="toolbar"><select id="findings" aria-label="Wybierz propozycję"></select><button id="refresh">Odśwież audyt</button></div>
+<p id="status" role="status" aria-live="polite"></p>
+<section class="panel" id="panel" hidden>
+<div class="details"><h2 id="title"></h2><div id="advice" class="muted"></div></div>
+<div class="columns"><div>Oryginał</div><div>Propozycja</div></div>
+<div class="code" id="code"></div>
+<div class="editor">
+<label for="replacement">Proponowana linia (puste pole usuwa linię)</label>
+<input id="replacement" autocomplete="off" spellcheck="false">
+<p class="muted">Sprawdź skutki zmiany. Dla sekretów i TODO wpisz własną propozycję lub odrzuć zgłoszenie.</p>
+<div class="actions"><button class="approve" id="approve">Zatwierdź i zapisz</button><button class="reject" id="reject">Odrzuć propozycję</button></div>
+</div></section>
+</main>
+<script>
+const sessionKey = '__SESSION_TOKEN__';
+const el = id => document.getElementById(id);
+let findings = [], current = null, lines = [], generation = 0;
+async function request(path, body) {
+  const options = body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json','X-Auditor-Token':sessionKey}, body:JSON.stringify(body)};
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Błąd żądania');
+  return result;
+}
+function setStatus(message) { el('status').textContent = message; }
+function cell(line, n, cls) {
+  const box = document.createElement('div'); box.className = 'cell ' + cls;
+  const num = document.createElement('span'); num.className = 'num'; num.textContent = n;
+  const text = document.createElement('span'); text.textContent = line || ' ';
+  box.append(num, text); return box;
+}
+function renderCode() {
+  if (!current) return;
+  const fragment = document.createDocumentFragment();
+  const replacement = el('replacement').value;
+  lines.forEach((line, i) => {
+    const active = i + 1 === current.line;
+    const row = document.createElement('div'); row.className = 'row';
+    row.append(cell(line, i + 1, active ? 'old' : ''), cell(active ? (replacement || '⟨linia usunięta⟩') : line, active && !replacement ? '' : i + 1, active && replacement !== line ? 'new' : ''));
+    fragment.append(row);
+  });
+  el('code').replaceChildren(fragment);
+}
+async function selectFinding() {
+  const seq = ++generation;
+  current = findings.find(f => f.id === el('findings').value) || null;
+  el('panel').hidden = !current;
+  if (!current) return;
+  const f = current;
+  el('title').textContent = `[${f.severity}] ${f.path}:${f.line}`;
+  el('advice').textContent = `${f.message}. ${f.advice}`;
+  el('replacement').value = f.replacement;
+  el('approve').disabled = true;
+  el('replacement').disabled = !f.editable;
+  if (!f.editable) setStatus('Wersja staged różni się od pliku roboczego. Zapis jest wyłączony.');
+  const data = await request(`/api/findings/${f.id}/file`);
+  if (seq !== generation) return;
+  lines = data.lines; renderCode(); updateApprove();
+  const code = el('code'); code.scrollTop = Math.max(0, (f.line - 5) * 22);
+}
+function updateApprove() {
+  el('approve').disabled = !current || !current.editable || el('replacement').value === current.original;
+}
+async function load() {
+  findings = await request('/api/findings');
+  el('findings').replaceChildren(...findings.map(f => {
+    const option = document.createElement('option'); option.value = f.id;
+    option.textContent = `[${f.severity}] ${f.path}:${f.line} · ${f.message}`; return option;
+  }));
+  el('findings').disabled = !findings.length;
+  setStatus(findings.length ? `Zgłoszenia do przeglądu: ${findings.length}` : 'Brak zgłoszeń do przeglądu.');
+  await selectFinding();
+}
+function guarded(fn) { return async () => { try { await fn(); } catch (e) { setStatus(e.message); } }; }
+el('findings').onchange = guarded(selectFinding);
+el('replacement').oninput = () => { renderCode(); updateApprove(); };
+el('refresh').onclick = guarded(async () => { await request('/api/refresh', {}); await load(); });
+el('reject').onclick = guarded(async () => { if (!current) return; await request(`/api/findings/${current.id}/reject`, {}); await load(); });
+el('approve').onclick = guarded(async () => {
+  if (!current || el('approve').disabled) return;
+  const id = current.id, replacement = el('replacement').value;
+  el('approve').disabled = true;
+  await request(`/api/findings/${id}/approve`, {replacement});
+  await load();
+});
+guarded(load)();
+</script>
+</body>
+</html>
